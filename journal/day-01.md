@@ -129,9 +129,9 @@ Each job takes 4 round trips: BEGIN, claim, update, COMMIT (plus a WAL flush).
 What `SKIP LOCKED` does, why plain `FOR UPDATE` serialises workers, and why a queue table needs a partial index on pending rows.
 
 ## Teach-back (write in your own words)
-> If a teammate asked me why the worker got slower and slower, and how the partial index fixed it, I'd say…
->
-> _(write here)_
+> When a worker claims a job it **locks** the row; other workers using `SKIP LOCKED` **skip** it and take the next row. Without `SKIP LOCKED`, every worker **waits** on the same first row until the first one **commits**, so ten workers do the work of one. The primary-key index is sorted by **id** and doesn't know about **status**, so every claim steps past all the **done** rows, which is O(N²) in total. A partial index holds only **pending** rows, so the next job is always the **first entry** (O(log N) per claim).
+
+**Self-check (24 Dec):** 1 ✅ · 2 mostly ✅ (lock released at COMMIT) · 3 partial: missed that the pkey index ignores **status** and that **done** rows are what pile up. Review first tomorrow.
 
 ## Recall questions (also in Anki)
 1. Two workers run `FOR UPDATE` (no SKIP) on the same first row. What happens?

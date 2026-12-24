@@ -5,3 +5,11 @@ Why must a queue's status column be NOT NULL?;NULL = 'pending' yields NULL (unkn
 Wrapping 100K single-row inserts in ONE transaction removes which cost and which remain?;Removes the per-row commit (WAL fsync). Still 100K round trips and parse/plan steps. Only batching removes those.;day-01
 Why did the claim query (ORDER BY id LIMIT 1 on the pkey) become O(N^2) and what fixes it?;The pkey index ignores status so every claim walks past all done rows (0+1+...+N-1). Fix: partial index ON jobs(id) WHERE status='pending'.;day-01
 Why use INSERT ... SELECT FROM unnest(...) RETURNING id instead of COPY in the API?;COPY cannot return generated ids or use ON CONFLICT. unnest sends many rows as array params in one statement.;day-01
+State Little's Law. How many jobs in flight for 500 jobs/s at 200 ms latency?;in flight = throughput x latency -> 500 x 0.2 = 100.;day-02
+What does the GIL block and what does it not block?;Blocks parallel execution of Python bytecode across threads. Does NOT block I/O waits - waiting threads/coroutines let others run.;day-02
+Coroutine vs thread vs process - one line each.;Coroutine: cheap task taking turns on one thread at await points. Thread: OS-scheduled, shares memory, limited by the GIL. Process: separate memory and interpreter, true CPU parallelism.;day-02
+Why never hold a DB transaction open across an LLM/network call?;A transaction pins one connection (64 in-flight jobs = 64 idle connections vs max_connections 100) and holds locks + blocks VACUUM.;day-02
+After the claim transaction commits, what stops another worker claiming the same job?;The status change to 'running' - WHERE status='pending' no longer matches. NOT SKIP LOCKED (the lock is released at commit).;day-02
+What is backpressure and how does a bounded asyncio.Queue create it?;A slow consumer slowing down a fast producer. await queue.put() blocks when the queue is full, so the claimer runs at executor speed.;day-02
+How do you size an in-memory work queue?;queue size = consumer rate x longest producer stall to hide. 64 executors at 200 ms = 320/s x 25 ms = ~8. Backlog belongs in the DB.;day-02
+6 worker processes with pool 10 each plus an API pool of 10 - how many Postgres connections?;70 - a pool lives in one process's memory so every process opens its own.;day-02

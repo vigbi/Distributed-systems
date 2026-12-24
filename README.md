@@ -36,11 +36,36 @@ uvicorn app.main:app                             # API: POST /jobs
 | **+ partial index `WHERE status='pending'`** | **100K jobs in 494.5 s (202 jobs/s), steady** |
 | + `synchronous_commit = off` (experiment, not durable) | 326 jobs/s (1.75x): commit flush ≈ 40% of per-job time |
 
+### Throughput vs concurrency, 200 ms simulated LLM latency (`loadgen/bench_concurrency.py`)
+
+1 process, asyncpg pool of 10, two short transactions per job (claim → `running`, LLM call outside any transaction, → `done`).
+
+![throughput vs concurrency](docs/results/concurrency.png)
+
+| Coroutines | jobs/s | Ideal (c ÷ 0.2 s) |
+|---|---|---|
+| 1 | 4.6 | 5 |
+| 4 | 18.5 | 20 |
+| 16 | 71.2 | 80 |
+| 64 | 280.8 | 320 |
+| 256 | 748 (first run) / ~1,030 (re-runs) | 1,280 |
+
+**Hypothesis "pool of 10 is the bottleneck at 256": rejected.** Pools of 10/20/40 all gave ~1,030 jobs/s. Remaining gap: per-job DB round trips, Windows timer granularity, Python at ~60% of one core. Next: more processes.
+
+### Backpressure: claimer → bounded queue → 64 executors (`worker/queued_worker.py`)
+
+| maxsize | jobs/s | Queue wait p50 | Queue wait p99 | Claimed but unstarted at stop |
+|---|---|---|---|---|
+| **8** | 308 | **0.1 ms** | 54 ms | **1** |
+| 600 | 336 | 102 ms | 233 ms | 73 |
+
+A big buffer adds latency and crash orphans without adding throughput.
+
 ## Layout
 
 ```
 app/       FastAPI API (POST /jobs, batch insert via unnest)
-worker/    claim loop (SKIP LOCKED)
+worker/    worker.py (Day 1 loop), async_worker.py (N coroutines), queued_worker.py (bounded queue)
 db/        schema.sql
 loadgen/   benchmarks
 journal/   daily notes

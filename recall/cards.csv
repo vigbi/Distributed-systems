@@ -1,0 +1,7 @@
+Two workers run SELECT ... FOR UPDATE (no SKIP LOCKED) on the same first row. What happens?;The second blocks until the first commits - all workers get serialised behind one row.;day-01
+What does SKIP LOCKED trade away?;Strict FIFO ordering - skipped rows are taken later; completion order is not insertion order.;day-01
+Why claim and complete jobs in short transactions?;Long transactions hold row locks and block VACUUM.;day-01
+Why must a queue's status column be NOT NULL?;NULL = 'pending' yields NULL (unknown) and WHERE keeps only true rows - the job is never picked up and is silently lost.;day-01
+Wrapping 100K single-row inserts in ONE transaction removes which cost and which remain?;Removes the per-row commit (WAL fsync). Still 100K round trips and parse/plan steps. Only batching removes those.;day-01
+Why did the claim query (ORDER BY id LIMIT 1 on the pkey) become O(N^2) and what fixes it?;The pkey index ignores status so every claim walks past all done rows (0+1+...+N-1). Fix: partial index ON jobs(id) WHERE status='pending'.;day-01
+Why use INSERT ... SELECT FROM unnest(...) RETURNING id instead of COPY in the API?;COPY cannot return generated ids or use ON CONFLICT. unnest sends many rows as array params in one statement.;day-01

@@ -71,3 +71,16 @@ loadgen/   benchmarks
 journal/   daily notes
 recall/    Anki cards
 ```
+
+## Day 3: crash-proof leases
+
+Claim = timed reservation (`worker_id`, `leased_until`). Heartbeat renews it every lease/3; a reaper
+returns expired leases to `pending`. Heartbeat and complete are guarded by `worker_id = me`, so a
+worker that lost its lease can't extend or finish it.
+
+Crash test (`faults/crash_test.py`): 100K jobs, 4 procs x 64 coroutines, 200 ms jobs, lease 10 s, reaper 1 s,
+hard-kill a random worker every 5 s.
+
+| Kills | Lost jobs | Orphaned jobs | Orphan recovery p50 / max | Bound (lease + reap) | Throughput |
+|---|---|---|---|---|---|
+| 20 | **0** | 934 | 10.5 s / **11.0 s** | 11.0 s | 966 jobs/s |

@@ -123,7 +123,7 @@ Concurrency vs parallelism, why asyncio helps I/O-bound LLM calls but not CPU-bo
 ## Teach-back (your words)
 > If a teammate asked why we split the claim and the completion into two transactions and bounded the queue, I'd say…
 >
-> _(write here)_
+> We split claim and complete into two short transactions so nothing is held open during the 200 ms LLM call: an open transaction pins a pool connection (pool 10 → max 50 jobs/s), holds the row lock 200x longer than needed, and blocks VACUUM. After TX1 commits the lock is gone; what stops a second worker taking the job is the status change to 'running' (SKIP LOCKED only protects during the claim). We keep the claimer→executor queue small (8, not 600) so jobs don't pile up inside one process: piled-up jobs just wait (p50 102 ms vs 0.1 ms, same throughput), are stuck if that process crashes, and can't be taken by an idle worker in another process, while unclaimed they stay in Postgres where any free worker can grab them.
 
 ## Recall questions
 1. State Little's Law. How many jobs must be in flight for 500 jobs/s at 200 ms?

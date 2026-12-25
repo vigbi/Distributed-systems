@@ -84,3 +84,7 @@ hard-kill a random worker every 5 s.
 | Kills | Lost jobs | Orphaned jobs | Orphan recovery p50 / max | Bound (lease + reap) | Throughput |
 |---|---|---|---|---|---|
 | 20 | **0** | 934 | 10.5 s / **11.0 s** | 11.0 s | 966 jobs/s |
+
+Claim query at 1M rows (900K done): partial index **0.067 ms / 5 buffers** vs primary-key scan **103 ms / 12,708 buffers**
+(~1,500x). Putting the expired-lease check inside the claim (`pending OR expired`) loses the partial index (134 ms),
+so a reaper does it instead. Plans: [docs/explain-day03.md](docs/explain-day03.md).

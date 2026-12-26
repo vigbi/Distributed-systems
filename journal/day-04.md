@@ -63,7 +63,7 @@ Provider limit 200 req/s, 3,000 jobs at once, 500 workers, base 0.5 s, 6 attempt
 - On Windows, use `127.0.0.1` rather than `localhost`, which tries IPv6 first.
 
 ## Teach-back (your words)
-> _(write here: "Why does jitter matter, and why wasn't it enough to protect the provider in Relay?")_
+> When a batch of jobs hits 429, jitter spreads their retries across a time window, so the provider doesn't see synchronised peaks. It isn't enough to protect the provider in Relay: when a worker hits a 429 it puts that job back and immediately picks another one, which gets a 429 again, so the total load stays at roughly one request per worker no matter how long each job waits. (Fix: a global brake, either a token bucket on Day 8 or adaptive concurrency.)
 
 ## I can now explain
 Why jitter matters more than the backoff curve, why a queue also needs a global rate limit, and when a job should go to the DLQ rather than retry forever.

@@ -88,3 +88,29 @@ hard-kill a random worker every 5 s.
 Claim query at 1M rows (900K done): partial index **0.067 ms / 5 buffers** vs primary-key scan **103 ms / 12,708 buffers**
 (~1,500x). Putting the expired-lease check inside the claim (`pending OR expired`) loses the partial index (134 ms),
 so a reaper does it instead. Plans: [docs/explain-day03.md](docs/explain-day03.md).
+
+## Day 4: retries without storms
+
+Mock LLM provider (`mockllm/server.py`): configurable latency, 429/503/hang rates, rate limit, live `/admin/config`.
+Retry policy (`worker/retry.py`, unit-tested): retry 429/5xx/timeouts, never other 4xx; exponential backoff
+(base 0.5 s, cap 20 s) with optional full jitter; 6 attempts, then the DLQ. Retries are durable: the job goes back to
+`pending` with `run_at = now() + backoff`, so the worker is free meanwhile. Job → `dead` + DLQ row is one statement.
+
+Random failures (43% of calls fail, 3,000 jobs): 2,986 done, **14 in the DLQ** (expected 3000 × 0.43⁶ ≈ 19), all with
+6 attempts; a 400 goes to the DLQ on attempt 1.
+
+**Retry storm** (`loadgen/bench_storm.py`): provider limit 200 req/s, 3,000 jobs at once, 500 workers.
+
+![retry storm](docs/results/storm.png)
+
+| Jitter | Provider calls | Wasted (429) | Peak | DLQ |
+|---|---|---|---|---|
+| none | 8,276 | 64% | 929/s | 0 |
+| full | 9,906 | 70% | 968/s | 50 |
+
+Finding: jitter removed the synchronised waves and idle gaps (served traffic sits flat on the limit), but **neither run
+reduced the overload** (~900 req/s, 4.5x the limit, for 10 s). Backoff delays a *job*, not a *worker*: after a 429 the
+worker immediately claims another job. A queue needs a global rate limit (Day 8 token bucket) or adaptive concurrency
+(AIMD). Full jitter also put 50 jobs in the DLQ: shorter average waits brought retries back during the overload.
+
+Side finding: httpx managed ~110 req/s at 64 concurrent requests in one process; aiohttp ~2,500 req/s, so the worker uses aiohttp.

@@ -20,3 +20,10 @@ Lease length trade-off?;Short = fast orphan recovery but more stolen/duplicate w
 Why can't 'WHERE status=pending OR (running AND expired)' use the partial index on pending?;Running rows aren't in that index, so it could miss valid results; the planner walks the pkey instead (901K rows filtered). Partial index usable only if query WHERE implies index WHERE.;day-03
 What does BUFFERS show in EXPLAIN ANALYZE?;How many 8 KB pages the query touched (hit = from cache, read = from disk). The honest measure of work: 5 vs 12,708 pages for one row.;day-03
 Leases give at-least-once or exactly-once execution?;At-least-once: a worker can die after paying for the LLM call but before commit, and the retry pays again. Exactly-once effects need idempotency (Day 6).;day-03
+Which failures should a job retry, and which not?;Retry transient ones: 429, 5xx, timeouts, connection errors. Never other 4xx (400, 401, 404): the same request fails every time.;day-04
+Why is a timeout the riskiest error to retry?;It's ambiguous: the provider may have finished and billed the call with only the reply lost, so the retry pays twice (needs idempotency, Day 6).;day-04
+What does full jitter compute?;sleep = random.uniform(0, min(cap, base * 2**attempt)). Exponential sets the window, random spreads clients across it.;day-04
+Why doesn't plain exponential backoff stop a retry storm?;Clients that failed together wait the same time and retry together: spikes just get further apart. Jitter de-synchronises them.;day-04
+Why didn't backoff stop the overload in Relay's queue?;Backoff delays a job, not a worker. After a 429 the worker claims the next job right away, so total load = number of workers. Needs a global rate limit or adaptive concurrency.;day-04
+With 43% failure per call and 6 attempts, what fraction of jobs reach the DLQ?;0.43^6 ≈ 0.6% (3,000 jobs → ~19). With 3 attempts 0.43^3 ≈ 8%. Extra attempts help a lot for random failures.;day-04
+Why retry via run_at in the DB rather than sleeping in the worker?;The worker and its lease are free during the backoff; the retry survives a worker crash; and the claim simply skips jobs whose run_at is in the future.;day-04

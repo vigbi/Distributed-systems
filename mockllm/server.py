@@ -30,11 +30,13 @@ class Config(BaseModel):
     p_hang: float = 0.0                 # never answers in time -> client timeout
     hang_s: float = 60.0
     max_prompt_chars: int = 20_000      # longer prompt -> 400 (permanent error)
+    rps_limit: int = 0                  # >0: serve at most this many requests per wall-clock second, 429 the rest
 
 
 cfg = Config()
 t_start = time.time()
 stats: dict[int, dict[str, int]] = defaultdict(lambda: defaultdict(int))  # second -> outcome -> count
+window = {"second": 0, "served": 0}       # fixed 1-second window for rps_limit
 
 
 class CompleteIn(BaseModel):
@@ -52,6 +54,14 @@ async def complete(body: CompleteIn):
     if len(body.prompt) > cfg.max_prompt_chars:
         record("400")
         return JSONResponse({"error": "prompt too long"}, status_code=400)
+    if cfg.rps_limit:
+        sec = int(time.time())
+        if window["second"] != sec:
+            window.update(second=sec, served=0)
+        if window["served"] >= cfg.rps_limit:
+            record("429")
+            return JSONResponse({"error": "rate limited"}, status_code=429, headers={"Retry-After": "1"})
+        window["served"] += 1
     r = random.random()
     if r < cfg.p429:
         record("429")

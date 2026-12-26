@@ -68,7 +68,7 @@ The claim stays `status='pending'` so it keeps the partial index (see §7).
 - Claim at 1M rows: 0.067 ms vs 103 ms (~1,500x), 5 vs 12,708 pages.
 
 ## Teach-back (your words)
-> _(write here: "If a teammate asked why a crashed worker's job isn't lost, and how lease length trades recovery speed against duplicate work, I'd say…")_
+> A crashed worker's job isn't lost because its claim is a lease: once the lease runs out, the reaper puts it back to pending and another worker takes it. A longer lease means slower recovery, since nobody can take the job until the lease expires. If the lease is too short, a slow but healthy job's lease expires mid-call and two workers end up running the same job (double cost). The fix is a short lease plus a heartbeat that keeps renewing it while the worker is alive.
 
 ## I can now explain
 Why a crashed worker's job isn't lost, and how the lease length trades recovery speed against duplicate work.

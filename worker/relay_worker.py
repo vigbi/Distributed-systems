@@ -1,13 +1,14 @@
-"""Relay worker (Day 4): leases + heartbeat (Day 3) + real HTTP calls + durable retries + DLQ.
+"""Relay worker: leases + heartbeat (Day 3), durable retries + DLQ (Day 4), results + metrics (Day 5).
 
   claim     pending & run_at <= now()  ->  running (lease)
   call      POST mock LLM with a timeout
-  ok        -> done
+  ok        -> done + results row                (one atomic statement)
   retryable -> pending, run_at = now() + backoff   (coroutine is free meanwhile)
   fatal / attempts used up -> dead + DLQ row        (one atomic statement)
 Every transition is guarded by worker_id = me.
 
-Usage: python worker/relay_worker.py --concurrency 64 --jitter full
+Usage: python worker/relay_worker.py --concurrency 64 --jitter full --metrics-port 9101
+Env: RELAY_DSN, RELAY_LLM_URL (defaults: local Docker Postgres, local mock LLM)
 """
 import argparse
 import asyncio
@@ -19,14 +20,25 @@ from pathlib import Path
 
 import aiohttp
 import asyncpg
+from prometheus_client import Counter, Histogram, start_http_server
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from worker.retry import FATAL, OK, Policy  # noqa: E402
 
-DSN = "postgresql://relay:relay@localhost:5432/relay"
+DSN = os.environ.get("RELAY_DSN", "postgresql://relay:relay@localhost:5432/relay")
 # 127.0.0.1, not localhost: on Windows localhost tries IPv6 first.
 # aiohttp, not httpx: httpx collapsed to ~110 req/s at 64 concurrent requests in one process (aiohttp: ~2,500).
-LLM_URL = "http://127.0.0.1:8001/v1/complete"
+LLM_URL = os.environ.get("RELAY_LLM_URL", "http://127.0.0.1:8001/v1/complete")
+
+# --- metrics (scraped by Prometheus from :<metrics-port>/metrics) ---
+JOBS = Counter("relay_jobs_total", "Job attempts by outcome", ["outcome"])          # done | retry | dead
+LLM_CALLS = Counter("relay_llm_calls_total", "Provider calls by result", ["code"])  # 200 | 429 | 503 | timeout ...
+CLAIM_S = Histogram("relay_claim_seconds", "Claim query latency",
+                    buckets=(.0005, .001, .002, .005, .01, .02, .05, .1, .25, .5, 1))
+LLM_S = Histogram("relay_llm_seconds", "Provider call latency",
+                  buckets=(.05, .1, .2, .3, .5, .75, 1, 1.5, 2, 3, 5))
+E2E_S = Histogram("relay_job_e2e_seconds", "Job submitted -> done",
+                  buckets=(.25, .5, 1, 2, 5, 10, 20, 30, 60, 120, 300, 600))
 
 CLAIM = """
 UPDATE jobs SET status = 'running', worker_id = $1,
@@ -42,9 +54,17 @@ HEARTBEAT = """
 UPDATE jobs SET leased_until = now() + make_interval(secs => $3)
 WHERE id = $1 AND worker_id = $2 AND status = 'running'
 """
+# Result + status in one statement: a job is never 'done' without its result, and a crash
+# before commit leaves neither (the job is simply retried).
 COMPLETE = """
-UPDATE jobs SET status = 'done', leased_until = NULL, last_error = NULL
-WHERE id = $1 AND worker_id = $2 AND status = 'running'
+WITH j AS (
+    UPDATE jobs SET status = 'done', leased_until = NULL, last_error = NULL
+    WHERE id = $1 AND worker_id = $2 AND status = 'running'
+    RETURNING id, extract(epoch FROM now() - created_at)::float8 AS latency_s
+)
+INSERT INTO results (job_id, output, input_tokens, output_tokens, latency_s)
+SELECT id, $3, $4, $5, latency_s FROM j
+RETURNING latency_s
 """
 RETRY_LATER = """
 UPDATE jobs SET status = 'pending', worker_id = NULL, leased_until = NULL,
@@ -67,16 +87,23 @@ WHERE status = 'running' AND leased_until < now()
 """
 
 
-async def call_llm(http: aiohttp.ClientSession, payload) -> tuple[int | None, str]:
-    """-> (HTTP status or None for timeout/connection error, short error text)."""
+async def call_llm(http: aiohttp.ClientSession, payload) -> tuple[int | None, str, dict | None]:
+    """-> (HTTP status or None for timeout/connection error, short error text, response body if 2xx)."""
+    t = time.perf_counter()
     try:
         async with http.post(LLM_URL, json={"prompt": payload.get("prompt", "")}) as r:
+            body = await r.json() if r.status < 300 else None
             await r.read()
-            return r.status, "" if r.status < 300 else f"http {r.status}"
+            LLM_CALLS.labels(str(r.status)).inc()
+            return r.status, "" if r.status < 300 else f"http {r.status}", body
     except asyncio.TimeoutError:
-        return None, "timeout"
+        LLM_CALLS.labels("timeout").inc()
+        return None, "timeout", None
     except aiohttp.ClientError as e:
-        return None, f"transport: {type(e).__name__}"
+        LLM_CALLS.labels("transport").inc()
+        return None, f"transport: {type(e).__name__}", None
+    finally:
+        LLM_S.observe(time.perf_counter() - t)
 
 
 async def heartbeat(pool, job_id, me, lease):
@@ -89,28 +116,36 @@ async def heartbeat(pool, job_id, me, lease):
 
 async def worker_loop(pool, http, me, policy, lease, stop_at, stats):
     while time.perf_counter() < stop_at:
+        t = time.perf_counter()
         async with pool.acquire() as conn:
             job = await conn.fetchrow(CLAIM, me, lease)
+        CLAIM_S.observe(time.perf_counter() - t)
         if job is None:
             await asyncio.sleep(0.05)
             continue
         hb = asyncio.create_task(heartbeat(pool, job["id"], me, lease))
         try:
             payload = json.loads(job["payload"]) if isinstance(job["payload"], str) else job["payload"]
-            status, err = await call_llm(http, payload)
+            status, err, body = await call_llm(http, payload)
         finally:
             hb.cancel()
         kind, delay = policy.next_step(status, job["attempts"])
         async with pool.acquire() as conn:
             if kind == OK:
-                res = await conn.execute(COMPLETE, job["id"], me)
-                stats["done"] += res == "UPDATE 1"
+                latency = await conn.fetchval(COMPLETE, job["id"], me, body["text"],
+                                              body["input_tokens"], body["output_tokens"])
+                if latency is not None:          # None: we lost the lease, someone else owns it
+                    stats["done"] += 1
+                    JOBS.labels("done").inc()
+                    E2E_S.observe(latency)
             elif kind == FATAL:
                 await conn.execute(TO_DLQ, job["id"], me, err)
                 stats["dead"] += 1
+                JOBS.labels("dead").inc()
             else:
                 await conn.execute(RETRY_LATER, job["id"], me, delay, err)
                 stats["retried"] += 1
+                JOBS.labels("retry").inc()
 
 
 async def reaper(pool, interval, stop_at):
@@ -148,9 +183,14 @@ def main():
     ap.add_argument("--lease", type=float, default=10.0)
     ap.add_argument("--duration", type=float, default=float("inf"))
     ap.add_argument("--worker-id")
+    ap.add_argument("--metrics-port", type=int, default=0, help="expose Prometheus /metrics (0 = off)")
+    ap.add_argument("--pool-size", type=int, default=20)
     a = ap.parse_args()
+    if a.metrics_port:
+        start_http_server(a.metrics_port)
     policy = Policy(a.base, a.cap, a.max_attempts, a.jitter)
-    stats, dt = asyncio.run(run(a.concurrency, policy, a.lease, a.timeout, a.duration, worker_id=a.worker_id))
+    stats, dt = asyncio.run(run(a.concurrency, policy, a.lease, a.timeout, a.duration,
+                                 pool_size=a.pool_size, worker_id=a.worker_id))
     print(f"{stats} in {dt:.1f}s")
 
 

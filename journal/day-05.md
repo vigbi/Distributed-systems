@@ -55,7 +55,9 @@ Postgres (runs `db/001…004` on first start) · mock LLM · API · **4 worker c
 - **Bottleneck (docker stats):** mockllm **96%** (one Python process = one core), db 128%, workers ~50%. Our *fake provider* caps Relay. Day 10 measures this properly.
 
 ## Teach-back (your words)
-> _(write here: "Walk a job through Relay: who touches it, where it can fail, and why we watch p99 rather than the average.")_
+> A job is inserted by the API, then claimed by a worker (with a lease), which sends it to the LLM and waits for the response; the response is stored in the DB together with status 'done'. It can fail for various reasons: timeout, server down (5xx), or too many requests (429). Those go back to pending with a jittered backoff, a 400 or the 6th failure goes to the DLQ, and if the worker itself dies the lease expires and the reaper frees the job. We watch p99 rather than the average because the average hides the slow requests; p99 shows how long the slowest 1% waited, so we know what to optimise.
+>
+> _(Added by tutor to your answer: who inserts the job, the lease, and what happens after each kind of failure.)_
 
 ## I can now explain
 The full request path, and why p99 rather than the average is the number to watch.

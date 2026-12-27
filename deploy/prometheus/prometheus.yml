@@ -1,0 +1,13 @@
+global:
+  scrape_interval: 5s
+scrape_configs:
+  - job_name: api
+    metrics_path: /metrics/
+    static_configs:
+      - targets: ["api:8000"]
+  - job_name: worker              # every replica: the compose DNS name resolves to all of them
+    dns_sd_configs:
+      - names: ["worker"]
+        type: A
+        port: 9101
+        refresh_interval: 5s

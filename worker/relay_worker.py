@@ -14,6 +14,7 @@ import argparse
 import asyncio
 import json
 import os
+import socket
 import sys
 import time
 from pathlib import Path
@@ -159,7 +160,9 @@ async def run(concurrency, policy, lease=10.0, timeout=2.0, duration=float("inf"
               pool_size=20, worker_id=None, reap=1.0):
     pool = await asyncpg.create_pool(DSN, min_size=2, max_size=pool_size)
     stats = {"done": 0, "retried": 0, "dead": 0}
-    wid = worker_id or f"p{os.getpid()}"
+    # Hostname + pid: in containers every replica is often pid 1, so pid alone would collide
+    # and break the worker_id = me guard.
+    wid = worker_id or f"{socket.gethostname()}-{os.getpid()}"
     t0 = time.perf_counter()
     stop_at = t0 + duration
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=timeout),

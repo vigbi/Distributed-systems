@@ -2,19 +2,54 @@
 
 A durable, multi-tenant LLM batch-job platform built on PostgreSQL (`FOR UPDATE SKIP LOCKED`), with leases, retries, exactly-once effects, rate limiting and fair scheduling. Built day by day; every number below comes from a script in this repo.
 
-## Quick start
+## Quick start (v0.1)
 
 ```bash
-docker compose up -d
-docker compose exec -T db psql -U relay < db/schema.sql
-python -m venv .venv && .venv/Scripts/activate   # Windows (Linux/macOS: source .venv/bin/activate)
-pip install fastapi uvicorn asyncpg
-python loadgen/bench_insert.py 100000            # insert benchmark (leaves jobs in the table)
-python worker/worker.py                          # drain the queue with one worker
-uvicorn app.main:app                             # API: POST /jobs
+python -m venv .venv && .venv/Scripts/activate      # Linux/macOS: source .venv/bin/activate
+pip install -r requirements.txt matplotlib
+python demo.py                                      # builds + starts everything, runs 10K jobs, prints results
+```
+Live dashboard: http://localhost:3000 (Grafana, no login) · API: http://localhost:8000/docs · Prometheus: http://localhost:9090
+
+## Architecture
+
+```mermaid
+flowchart LR
+    C[Client] -- "POST /jobs (batch)<br/>GET /jobs/{id}" --> API[API<br/>FastAPI]
+    API -- "INSERT ... unnest" --> PG[(Postgres<br/>jobs · results · dlq)]
+    subgraph W["Workers: 4 containers x 64 coroutines"]
+      direction TB
+      CL[claim<br/>SKIP LOCKED + lease] --> CALL[call provider<br/>timeout 2 s]
+      CALL --> DEC{result?}
+      HB[heartbeat<br/>renews lease]
+      RP[reaper<br/>expired leases to pending]
+    end
+    PG <-- "claim / heartbeat / reap" --> W
+    CALL -- HTTP --> LLM[LLM provider<br/>mock: 429 · 503 · hangs]
+    DEC -- "ok: done + result<br/>(one statement)" --> PG
+    DEC -- "429/5xx/timeout: pending,<br/>run_at = now() + jittered backoff" --> PG
+    DEC -- "400 or 6 attempts: dead + DLQ row<br/>(one statement)" --> PG
+    W -. "/metrics" .-> PR[Prometheus] --> GF[Grafana]
+    API -. "/metrics (queue depth)" .-> PR
 ```
 
-## Results
+**Who owns what:** the API only inserts. Workers own the job lifecycle: claiming (lease), retries (backoff + jitter),
+the DLQ, and writing results. Every worker transition is guarded by `worker_id = me`, so a worker that lost its lease
+can't touch the job. Crash safety comes from leases + the reaper; consistency comes from single-statement transitions.
+
+## v0.1 results
+
+`python demo.py`: 10,000 jobs, 4 workers x 64 coroutines, mock provider with 10% 429, 5% 503, 1% hangs, ~200 ms median.
+
+| Throughput | e2e p50 | e2e p99 | Retries | DLQ | Lost |
+|---|---|---|---|---|---|
+| 426 jobs/s | 7.7 s | 14.5 s | 1,899 | 0 | **0** |
+
+- e2e latency (submitted → done) is mostly **queueing**: 10K jobs arrive at once and drain in 23.5 s.
+- **Current bottleneck: the mock provider** (one Python process at ~96% of a core); the workers sit at ~50% CPU and
+  Postgres at ~130%. Day 10 measures the real ceiling.
+
+## Day 1–2 results
 
 **Hardware/config:** Windows 10 laptop, Docker Desktop (WSL2), Postgres 16 default config, Python 3.12, asyncpg.
 
@@ -64,12 +99,13 @@ A big buffer adds latency and crash orphans without adding throughput.
 ## Layout
 
 ```
-app/       FastAPI API (POST /jobs, batch insert via unnest)
-worker/    worker.py (Day 1 loop), async_worker.py (N coroutines), queued_worker.py (bounded queue)
-db/        schema.sql
-loadgen/   benchmarks
-journal/   daily notes
-recall/    Anki cards
+app/       API: POST /jobs (batch insert via unnest), GET /jobs/{id}, /metrics
+worker/    relay_worker.py (current), retry.py (policy); earlier days: worker.py, async_worker.py, queued_worker.py, lease_worker.py
+mockllm/   fake provider with configurable latency, 429/503/hangs, rate limit
+db/        001_schema.sql ... 004_results.sql (run in order by Postgres on first start)
+deploy/    Prometheus config, Grafana datasource + dashboard
+loadgen/   benchmarks        faults/  crash test        tests/  unit tests
+journal/   daily notes       recall/  Anki cards        demo.py  one-command demo
 ```
 
 ## Day 3: crash-proof leases

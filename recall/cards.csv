@@ -27,3 +27,11 @@ Why doesn't plain exponential backoff stop a retry storm?;Clients that failed to
 Why didn't backoff stop the overload in Relay's queue?;Backoff delays a job, not a worker. After a 429 the worker claims the next job right away, so total load = number of workers. Needs a global rate limit or adaptive concurrency.;day-04
 With 43% failure per call and 6 attempts, what fraction of jobs reach the DLQ?;0.43^6 ≈ 0.6% (3,000 jobs → ~19). With 3 attempts 0.43^3 ≈ 8%. Extra attempts help a lot for random failures.;day-04
 Why retry via run_at in the DB rather than sleeping in the worker?;The worker and its lease are free during the backoff; the retry survives a worker crash; and the claim simply skips jobs whose run_at is in the future.;day-04
+Why write the result and status='done' in one transaction?;Two transactions leave a gap: result saved then crash = re-run + duplicate result; done then crash = result lost forever. One transaction = all or nothing (atomicity).;day-05
+What is p99?;Sort all latencies: p99 is the value 99% of requests beat; only 1 in 100 is slower. Shows the tail that averages hide.;day-05
+Why can't you average p99s across 4 workers?;Four p99s don't say how many slow jobs each had: the true p99 can be anywhere between them (one unlucky worker can own all the slowest jobs). Sum histogram buckets instead.;day-05
+What is a histogram metric?;A set of counters, one per latency range (Prometheus: cumulative, le = 'less or equal'). Counts add across workers; percentiles are read from them approximately (within a bucket).;day-05
+Name the four golden signals.;Latency, traffic, errors, saturation (Google SRE book).;day-05
+Why was v0.1's e2e p50 7.7 s when an LLM call takes 0.2 s?;Queueing: 10K jobs arrived at once and drained in 23.5 s, so the typical job waited ~half that. e2e = wait + work.;day-05
+What was v0.1's bottleneck and how did you know?;The mock provider: one Python process at ~96% of a core (docker stats), while workers sat at ~50%.;day-05
+Why name workers by hostname, not pid, in containers?;Every container's main process is often pid 1, so all replicas would share a worker_id and break the worker_id = me guard.;day-05

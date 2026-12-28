@@ -1,6 +1,6 @@
 """Relay API.
 
-POST /jobs          batch submit (up to 10K jobs per call)
+POST /jobs          batch submit (up to 10K jobs per call); optional Idempotency-Key header
 GET  /jobs/{id}     status, attempts, result or DLQ error
 GET  /metrics       Prometheus: queue depth by status, DLQ size, oldest ready job's age
 GET  /healthz
@@ -8,12 +8,13 @@ GET  /healthz
 Run: uvicorn app.main:app --port 8000      Env: RELAY_DSN
 """
 import asyncio
+import hashlib
 import json
 import os
 from contextlib import asynccontextmanager
 
 import asyncpg
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from prometheus_client import Gauge, make_asgi_app
 from pydantic import BaseModel, Field
 
@@ -71,16 +72,32 @@ async def healthz():
 
 
 @app.post("/jobs")
-async def submit_jobs(batch: BatchIn):
+async def submit_jobs(batch: BatchIn, idempotency_key: str | None = Header(default=None)):
     tenants = [j.tenant for j in batch.jobs]
     payloads = [json.dumps(j.payload) for j in batch.jobs]
-    async with app.state.pool.acquire() as conn:
+    body_hash = hashlib.sha256(json.dumps([tenants, payloads]).encode()).hexdigest()
+    async with app.state.pool.acquire() as conn, conn.transaction():  # key + jobs commit together
+        if idempotency_key:
+            # Atomic check-and-insert. If another request holds this key uncommitted, we WAIT here.
+            first = await conn.fetchval(
+                "INSERT INTO idempotency_keys (key, request_hash) VALUES ($1, $2) "
+                "ON CONFLICT (key) DO NOTHING RETURNING true", idempotency_key, body_hash)
+            if not first:  # a retry: replay the stored answer, insert nothing
+                prev = await conn.fetchrow(
+                    "SELECT request_hash, response FROM idempotency_keys WHERE key = $1", idempotency_key)
+                if prev["request_hash"] != body_hash:
+                    raise HTTPException(422, "Idempotency-Key reused with a different request body")
+                return {**json.loads(prev["response"]), "replayed": True}
         ids = await conn.fetch(
             "INSERT INTO jobs (tenant, payload) "
             "SELECT * FROM unnest($1::text[], $2::jsonb[]) RETURNING id",
             tenants, payloads,
         )
-    return {"inserted": len(ids), "first_id": ids[0]["id"] if ids else None}
+        resp = {"inserted": len(ids), "first_id": ids[0]["id"] if ids else None}
+        if idempotency_key:
+            await conn.execute("UPDATE idempotency_keys SET response = $2 WHERE key = $1",
+                               idempotency_key, json.dumps(resp))
+    return {**resp, "replayed": False}
 
 
 @app.get("/jobs/{job_id}")

@@ -102,9 +102,9 @@ A big buffer adds latency and crash orphans without adding throughput.
 app/       API: POST /jobs (batch insert via unnest), GET /jobs/{id}, /metrics
 worker/    relay_worker.py (current), retry.py (policy); earlier days: worker.py, async_worker.py, queued_worker.py, lease_worker.py
 mockllm/   fake provider with configurable latency, 429/503/hangs, rate limit
-db/        001_schema.sql ... 004_results.sql (run in order by Postgres on first start)
+db/        001_schema.sql ... 006_ledger.sql (run in order by Postgres on first start)
 deploy/    Prometheus config, Grafana datasource + dashboard
-loadgen/   benchmarks        faults/  crash test        tests/  unit tests
+loadgen/   benchmarks        faults/  crash tests + consistency checker        tests/  unit tests
 journal/   daily notes       recall/  Anki cards        demo.py  one-command demo
 ```
 
@@ -150,3 +150,32 @@ worker immediately claims another job. A queue needs a global rate limit (Day 8 
 (AIMD). Full jitter also put 50 jobs in the DLQ: shorter average waits brought retries back during the overload.
 
 Side finding: httpx managed ~110 req/s at 64 concurrent requests in one process; aiohttp ~2,500 req/s, so the worker uses aiohttp.
+
+## Day 6: never charge twice (exactly-once effects)
+
+**100 crash runs (hard kills), 0 duplicate charges, 0 lost jobs**, proven by `faults/check_consistency.py`
+(12 invariants) after `faults/exactly_once_test.py` (20K jobs, flaky provider, a random worker killed ~every 0.4 s).
+
+- **Submit:** optional `Idempotency-Key` header. `idempotency_keys.key` is a PRIMARY KEY (atomic check-and-insert)
+  and the key + jobs commit in one transaction. A retry replays the first answer; same key + different body = 422.
+  10 concurrent same-key requests: 1 insert, 9 replays, 3 jobs (not 30).
+- **Worker:** status `done` + result + `usage_ledger` row + attempt closed = **one statement**. The claim opens an
+  `attempts` row in the same statement. Ledger `PRIMARY KEY (job_id)` is the safety net.
+- **Provider:** calls carry `Idempotency-Key: job-<id>`; the mock replays finished answers without billing.
+- **Reconciliation:** the reaper marks a dead worker's open attempt `orphaned` = "we may have paid the provider for this".
+
+| 20K jobs, 100 kills | Provider honours keys | Provider ignores keys |
+|---|---|---|
+| Tenants billed (ledger rows) | 19,999 (+1 DLQ) | 19,999 (+1 DLQ) |
+| **Duplicate tenant charges** | **0** | **0** |
+| Lost jobs | 0 | 0 |
+| Orphaned attempts | 1,253 | 889 |
+| Provider calls billed to us | 20,008 | 20,992 |
+| Provider work billed twice | 9 | 993 |
+
+Exactly-once *delivery* to the provider is impossible (a crash or timeout leaves us unsure the call happened), so
+duplicate *cost* lands on us; the residual 9 are retries that arrived while the first call was still running (timeout
+1 s < 3 s hang). Exactly-once *effects* (one result, one charge) hold either way.
+
+**Does the checker catch bugs?** Mutation test: `worker/_mutant_split_ledger.py` writes the ledger in a separate
+transaction after `done`. Same 100-kill run: **`done_without_charge` = 85** (work done, never billed), all else 0.

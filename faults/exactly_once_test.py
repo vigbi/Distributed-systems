@@ -29,7 +29,7 @@ MOCK = "http://127.0.0.1:8001"
 
 def start_worker(a, name):
     return subprocess.Popen(
-        [sys.executable, str(ROOT / "worker" / "relay_worker.py"),
+        [sys.executable, str(ROOT / "worker" / a.worker_script),
          "--concurrency", str(a.concurrency), "--lease", str(a.lease), "--reap", str(a.reap),
          "--timeout", str(a.timeout), "--pool-size", "8", "--worker-id", name],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -97,4 +97,5 @@ if __name__ == "__main__":
     ap.add_argument("--kills", type=int, default=100)
     ap.add_argument("--kill-every", type=float, default=0.4)
     ap.add_argument("--no-idem", action="store_true")
+    ap.add_argument("--worker-script", default="relay_worker.py", help="e.g. a deliberately broken mutant")
     asyncio.run(main(ap.parse_args()))

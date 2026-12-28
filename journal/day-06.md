@@ -46,7 +46,18 @@ Code: `INSERT … ON CONFLICT (key) DO NOTHING RETURNING …`: a row back = you'
 - Mutant (ledger in its own transaction): `done_without_charge` = 85. The checker catches the bug.
 
 ## Teach-back
-_(to write: "If a teammate asked why the ledger row goes in the same transaction as the result, I'd say…")_
+The ledger row goes in the same transaction as the result, because if it is in different transactions, then when the
+result is stored and then the worker gets crashed, it is not added in the ledger table. It means that work is done but
+it's never counted or billed. The platform still paid twice because sometimes when the LLM response is slow, the worker
+gets timed out, drops that job, and a different worker takes that job and calls it. So here the idempotency key is also
+not helpful because we get a second call even before getting the result of the first call.
+
+*Tutor additions:*
+- *The other half of the rule: written in the other order (ledger first, then done), a crash would bill the tenant and
+  the retry would try to bill again. One transaction means a crash leaves neither, so the retry writes both exactly once.*
+- *Second way the platform pays twice: the worker crashes* after *the provider answered but before commit. Here the
+  provider key* does *help (the first call finished, so the retry gets a free replay: 993 → 9 doubles), but only if the
+  provider honours keys. Either way the cost is ours, never the tenant's, and `orphaned` attempts let us count it.*
 
 ## Recall
 1. Why is exactly-once delivery impossible while exactly-once effects are achievable?

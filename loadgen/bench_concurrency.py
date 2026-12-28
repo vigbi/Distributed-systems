@@ -22,7 +22,7 @@ OUT = pathlib.Path(__file__).resolve().parents[1] / "docs" / "results"
 
 async def reset_jobs(n):
     conn = await asyncpg.connect(DSN)
-    await conn.execute("TRUNCATE jobs, dlq, results RESTART IDENTITY")
+    await conn.execute("TRUNCATE jobs, dlq, results, attempts, usage_ledger, idempotency_keys RESTART IDENTITY")
     rows = [(f"tenant-{i % 10}", json.dumps({"prompt": f"doc {i}"})) for i in range(n)]
     await conn.copy_records_to_table("jobs", records=rows, columns=["tenant", "payload"])
     await conn.execute("VACUUM ANALYZE jobs")

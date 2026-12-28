@@ -61,7 +61,7 @@ async def main():
     ]
     print(f"{'method':<22}{'rows':>8}{'seconds':>10}{'rows/s':>12}{'est. 100K s':>13}")
     for name, fn, data in methods:
-        await conn.execute("TRUNCATE jobs RESTART IDENTITY")
+        await conn.execute("TRUNCATE jobs RESTART IDENTITY CASCADE")
         t0 = time.perf_counter()
         await fn(conn, data)
         dt = time.perf_counter() - t0
